@@ -33,7 +33,7 @@ async function view(pgid: number): Promise<View> {
     if (v) return v;
     await sleep(500);
   }
-  throw new Error(`brumate does not track group ${pgid}; is the daemon running with this workload in --dev or --tui?`);
+  throw new Error(`brumate does not track group ${pgid}; is the daemon running with this workload in its dev or tui list?`);
 }
 
 function stopped(pid: number): boolean {

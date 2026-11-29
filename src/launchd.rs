@@ -24,7 +24,7 @@ fn launchctl(args: &[&str]) -> Result<std::process::Output> {
     Ok(Command::new("/bin/launchctl").args(args).output()?)
 }
 
-pub fn install(idle: Duration, kill_after: Duration, dev_tools: &[String], tui_tools: &[String]) -> Result<()> {
+pub fn install() -> Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     if exe.components().any(|c| c.as_os_str() == "target") {
         eprintln!("warning: {} is a build output. Run `cargo install --path .` first.", exe.display());
@@ -40,11 +40,7 @@ pub fn install(idle: Duration, kill_after: Duration, dev_tools: &[String], tui_t
     <array>
         <string>{exe}</string>
         <string>daemon</string>
-        <string>--idle</string>
-        <string>{idle}</string>
-        <string>--kill-after</string>
-        <string>{kill_after}</string>
-{tools}    </array>
+    </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ProcessType</key><string>Background</string>
@@ -54,14 +50,6 @@ pub fn install(idle: Duration, kill_after: Duration, dev_tools: &[String], tui_t
 </plist>
 "#,
         exe = exe.display(),
-        idle = humantime::format_duration(idle),
-        kill_after = humantime::format_duration(kill_after),
-        tools = dev_tools
-            .iter()
-            .map(|t| ("--dev", t))
-            .chain(tui_tools.iter().map(|t| ("--tui", t)))
-            .map(|(flag, t)| format!("        <string>{flag}</string>\n        <string>{t}</string>\n"))
-            .collect::<String>(),
         log = log.display(),
     );
     let path = plist_path();

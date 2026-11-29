@@ -48,16 +48,36 @@ brumate thaw <pid>
 
 | Group | Found by | Wakes on |
 |---|---|---|
-| Dev servers: `vite`, `rsbuild`, `rspack` (`--dev` changes the list; an entry can have more words, for example `--dev "node --watch"`) | argv, every 10 s | a waiting connection on a listening port of the group |
-| Coding agents: `claude`, `codex`, `agy`, `agy_acp_server.par` (`--tui` changes the list) | the foreground program of a [Rex](#rex) block, or a program that another program drives through stdin (for example T3 Code) | focus on the Rex block, or unread input on stdin |
+| Dev servers: `vite`, `rsbuild`, `rspack` (add more in the [config file](#configuration)) | argv, every 10 s | a waiting connection on a listening port of the group |
+| Coding agents: `claude`, `codex`, `agy`, `agy_acp_server.par` (add more in the [config file](#configuration)) | the foreground program of a [Rex](#rex) block, or a program that another program drives through stdin (for example T3 Code) | focus on the Rex block, or unread input on stdin |
 
 A group is idle when it uses less than 3% of one core and its Rex block is not
 focused. brumate only freezes a group when it has a way to wake it. A plain
 terminal that is not Rex has no wake signal, so a `claude` there is not tracked.
 You can still freeze it by hand and thaw it with `brumate thaw`.
 
-After `--kill-after` (default 12 h) a frozen group is ended, to free its swap space.
-All options: `brumate install --help`.
+After `kill_after` (default 12 h) a frozen group is ended, to free its swap space.
+
+## Configuration
+
+Settings live in `~/.config/brumate/config.toml` (or `$XDG_CONFIG_HOME/brumate/config.toml`).
+The file is optional, and so is every key:
+
+```toml
+idle = "1h"          # freeze a group after this much idle time
+kill_after = "12h"   # end a frozen group after this much idle time (must be longer than idle)
+
+# These add to the built-in lists (vite, rsbuild, rspack and claude, codex, agy, agy_acp_server.par).
+dev = ["node --watch"]   # argv words, matched by file name; more words are allowed
+tui = ["aider"]          # name of a coding agent or other terminal program
+
+# Never track a group that matches. This wins over the lists above, built-in tools included.
+ignore = ["codex", "vite --port 5173"]
+```
+
+The daemon reads the file at start. After a change, run `brumate install` to restart it.
+`brumate install` checks the file first, so a mistake (for example a misspelled key) stops
+the install with a message and does not leave a daemon that crashes in a loop.
 
 ## Requirements
 
@@ -145,7 +165,7 @@ cargo uninstall brumate           # remove the binary
 ## Commands
 
 ```sh
-brumate install [--idle 1h] [--kill-after 12h] [--dev vite]… [--tui claude]…
+brumate install             # install the LaunchAgent, or restart it to apply a changed config
 brumate uninstall
 brumate ls [--json]         # STATE: running, frozen, swapped or ending
 brumate freeze <pid>        # freeze the process group of <pid> now
@@ -154,8 +174,7 @@ sudo brumate install-swapd  # optional root helper
 sudo brumate uninstall-swapd
 ```
 
-`brumate daemon --idle 30s --kill-after 2m --tui fakeclaude` runs the daemon in the
-foreground for testing. Stop the LaunchAgent first, so only one daemon runs.
+`brumate daemon --config test.toml` runs the daemon in the foreground for testing. Stop the LaunchAgent first, so only one daemon runs.
 
 ## How it works
 
@@ -178,7 +197,7 @@ foreground for testing. Stop the LaunchAgent first, so only one daemon runs.
 5. **Wake.** brumate writes the file back (on all cores, keeping any byte that the
    kernel wrote after the swap), deletes it, then sends `SIGCONT`. A frozen Rex block
    also wakes on focus; keys typed into it are kept and delivered after the wake.
-6. **End.** After `--kill-after`, a frozen group gets `SIGTERM` and `SIGCONT`, then
+6. **End.** After `kill_after`, a frozen group gets `SIGTERM` and `SIGCONT`, then
    `SIGKILL` 10 s later if it is still alive. Swapped processes are killed first.
 
 Frozen groups are saved in `~/Library/Application Support/brumate/state.json`. After

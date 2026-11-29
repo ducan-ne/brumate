@@ -19,6 +19,7 @@ use crate::ipc::{self, Request, Response, TargetView};
 use crate::proc::{self, Usage};
 use crate::rex;
 use crate::swap::{self, Swapper};
+use crate::config::Config;
 use crate::swapd;
 
 /// How often frozen groups are checked for waiting requests.
@@ -32,17 +33,6 @@ const ACTIVE_CPU_SHARE: f64 = 0.03;
 const KILL_GRACE: Duration = Duration::from_secs(10);
 /// Processes with less resident memory than this are not swapped to disk.
 const MIN_SWAP: u64 = 32 << 20;
-
-pub struct Config {
-    pub idle: Duration,
-    pub kill_after: Duration,
-    /// Dev servers, as argv words (see `argv_matches`).
-    pub dev_tools: Vec<String>,
-    /// argv basenames of terminal programs. Tracked when they run in a Rex
-    /// block, or when another program drives them through stdin (a pipe or a
-    /// Unix socket).
-    pub tui_tools: Vec<String>,
-}
 
 enum Msg {
     Ipc(Request, mpsc::Sender<Response>),
@@ -205,11 +195,12 @@ pub fn run(cfg: Config) -> Result<()> {
 
     let mut d = Daemon::load(cfg, protected)?;
     log!(
-        "started, freeze after {} idle, end after {} idle, dev servers: {}, terminal programs: {}, swap: {}",
+        "started, freeze after {} idle, end after {} idle, dev servers: {}, terminal programs: {}, ignored: {}, swap: {}",
         humantime::format_duration(d.cfg.idle),
         humantime::format_duration(d.cfg.kill_after),
         d.cfg.dev_tools.join(", "),
         d.cfg.tui_tools.join(", "),
+        if d.cfg.ignore.is_empty() { "none".into() } else { d.cfg.ignore.join(", ") },
         if d.use_helper { "root helper (all processes)" } else { "local (processes that allow it)" }
     );
     let mut last_scan: Option<Instant> = None;
@@ -273,6 +264,11 @@ fn is_dev_server(argv: &[String], tools: &[String]) -> bool {
 
 fn is_tui(argv: &[String], tools: &[String]) -> bool {
     argv_matches(argv, 2, tools)
+}
+
+/// Looks as far into argv as `is_dev_server` and `is_tui` together.
+fn is_ignored(argv: &[String], ignore: &[String]) -> bool {
+    argv_matches(argv, 3, ignore)
 }
 
 /// True when the group leader is the executable of a macOS app bundle. An app
@@ -417,6 +413,9 @@ impl Daemon {
                 continue;
             }
             let Some(argv) = proc::argv(p.pid) else { continue };
+            if is_ignored(&argv, &self.cfg.ignore) {
+                continue;
+            }
             let driven = self.rex_groups.contains_key(&p.pgid) || proc::stdin_unread(p.pid).is_some();
             let tui = driven && is_tui(&argv, &self.cfg.tui_tools);
             if (tui || is_dev_server(&argv, &self.cfg.dev_tools)) && !is_app_group(p.pgid) {
@@ -771,6 +770,17 @@ mod tests {
         assert!(dev("node /p/node_modules/.bin/rsbuild dev"));
         assert!(dev("bun /p/node_modules/.bin/vite --host"));
         assert!(dev("/x/bin/node --watch --watch-path=src src/bin.ts"));
+    }
+
+    #[test]
+    fn ignore_matches_like_the_tool_lists() {
+        let ignore = tools(&["codex", "vite --port 5173"]);
+        assert!(is_ignored(&argv("/x/bin/codex app-server"), &ignore));
+        assert!(is_ignored(&argv("node /p/node_modules/.bin/vite --port 5173"), &ignore));
+        assert!(!is_ignored(&argv("node /p/node_modules/.bin/vite --port 5199"), &ignore));
+        assert!(!is_ignored(&argv("node /p/node_modules/.bin/vite"), &ignore));
+        assert!(!is_ignored(&argv("claude"), &ignore));
+        assert!(!is_ignored(&argv("codex"), &[]));
     }
 
     #[test]
