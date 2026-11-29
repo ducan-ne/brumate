@@ -118,6 +118,30 @@ without it, dev servers and agents that other programs drive through stdin still
 - brumate never freezes a group that a macOS app leads, its own process group, or the
   group of one of its ancestors.
 
+## Stop and remove
+
+If a process looks stuck, or you want brumate gone, go in this order:
+
+```sh
+brumate thaw --all                # wake and restore every frozen or swapped group now
+brumate uninstall                 # stop the daemon and remove the LaunchAgent
+sudo brumate uninstall-swapd      # remove the root helper (if you installed it)
+cargo uninstall brumate           # remove the binary
+```
+
+- **Never send `SIGCONT` yourself to a swapped process** (`kill -CONT`). It would run
+  without its memory, so brumate kills it. Use `brumate thaw <pid>`.
+- If the daemon is not running while a group is frozen, start it again with
+  `brumate install`. It takes the groups back from `state.json` and restores them.
+  On stop, the daemon restores and thaws everything by itself.
+- `sudo brumate uninstall-swapd` refuses to run while a process is swapped through the
+  helper. Run `brumate thaw --all` first.
+- To turn the SIP debugging restriction back on, boot into Recovery and run
+  `csrutil enable`.
+- Logs: `~/Library/Logs/brumate.log` (daemon) and `/var/log/brumate-swapd.log` (helper).
+  State: `~/Library/Application Support/brumate/` (`state.json`, `swap/`); the helper
+  keeps its files in `/var/db/brumate/<uid>/`.
+
 ## Commands
 
 ```sh
