@@ -96,6 +96,16 @@ the install with a message and does not leave a daemon that crashes in a loop.
 
 ### Root helper (optional)
 
+| | Without the helper | With the helper |
+|---|---|---|
+| Freeze (no CPU use) | all programs | all programs |
+| Swap memory to disk | `node` (Vite and others) | also `claude`, `bun` and others |
+| SIP change | none | debugging restrictions off |
+
+Freeze alone does not free RAM. A frozen process keeps its memory until the system is
+under strong pressure, and compressed pages still count against it
+([EXPERIMENTS.md](EXPERIMENTS.md)). Swap frees the RAM at once.
+
 To swap `claude`, `bun` and other programs that refuse, install the root helper:
 
 ```sh
@@ -112,8 +122,12 @@ and run:
 csrutil enable --without debug
 ```
 
-**This lowers the security of your Mac.** Any root process can then read and change
-the memory of your other processes, and Apple does not support the setting. Do it
+This turns off only the debugging restriction, not all of SIP. The protection of
+system files and kernel extensions stays on (`csrutil status` shows each part). But
+**this lowers the security of your Mac.** Any root process can then read and change
+the memory of your other processes, so malware with root gets more power. Apple does
+not support the setting. You can undo it: boot into Recovery and run `csrutil enable`.
+Do not do it on a Mac that your employer manages; management tools can flag it. Do it
 only if you accept this. Without it, brumate still works (see above).
 
 What the helper does and does not do: it is a LaunchDaemon (`local.brumate.swapd`,
