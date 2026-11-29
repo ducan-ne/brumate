@@ -26,12 +26,33 @@ Frozen for 60 s, then one request.
 
 - **Footprint** is the memory the system charges to the process (`phys_footprint`). It
   counts compressed pages, so a plain `SIGSTOP` does not lower it. Swapping does.
+  `brumate ls` adds it up over the whole process group (for example `claude` and its
+  MCP servers). Pulse, Activity Monitor and the `footprint` tool show one process.
 - **Wake** is the time from the request to the moment the group runs again. It
   includes the poll interval of the daemon (250 ms) and the restore of the memory.
   The restore itself takes 0.03–0.07 s for a process of 200–700 MB (0.35 s for 1.3 GB in a test).
-- **Request after wake** is the full answer time for the first request. The process
-  must page its memory back in while it works, so it is slower than the warm request.
-  The "same request, warm" column is the same request one more time.
+- **Request after wake** is the full answer time for the first request. It is slower
+  than the warm request. The likely reason is that the process touches its restored
+  pages for the first time (see "Footprint after the wake" below); this is not
+  measured. The "same request, warm" column is the same request one more time.
+
+## Footprint after the wake
+
+The restore writes the memory back into RAM, but the system does not count it for the
+process until the process touches it. So the footprint after a wake is low, and it
+grows as the process works. Test: a Node process that holds 400 MB.
+
+| Step | Footprint |
+|---|---|
+| Running | 408 MB |
+| Frozen and swapped | 2 MB |
+| Woken, 0.3 s | 4 MB |
+| Woken, 5 s | 5 MB |
+| After the process read every page (120 ms) | 408 MB |
+
+The numbers of a Vite server in a demo show the same: 475 MB running, 20 MB frozen,
+40 MB right after the wake, 79 MB a few minutes later. Read the frozen numbers as
+"RAM that is free while the process sleeps", not as the size after the wake.
 
 ## Claude Code in a terminal (Rex)
 
@@ -39,10 +60,16 @@ A normal interactive `claude` session (2.1.332) in a Rex block:
 
 | Step | Result |
 |---|---|
-| Footprint running → swapped | 210 MB → 63 MB (34 MB on disk), with the two `node` MCP children swapped too |
+| Footprint running → swapped | 210 MB → 63 MB (34 MB on disk), summed over the group with the two `node` MCP children swapped too |
+| Same, `claude` alone, no MCP servers (Pulse) | 189–195 MB → 8–26 MB |
 | Swap out | 0.18–0.49 s |
 | Restore | 0.03–0.05 s (all processes of the group) |
+| `rex focus` → process runs again | 120–175 ms, median about 135 ms (10 cycles, 231 MB RSS, 36 MB swap file) |
 | Focus the block → typed text visible | 0.22 s |
+
+The `rex focus` time starts before the `rex` program starts. That program alone takes
+30–50 ms, so the wake itself is about 80–130 ms. The Mac was busy with other Claude
+sessions during this test.
 
 Text typed into the frozen block is kept and shows after the wake.
 

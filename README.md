@@ -1,8 +1,8 @@
 # brumate
 
 Freeze idle dev servers and coding agents on macOS, and swap their memory to disk.
-A frozen process uses almost no RAM and no CPU. A request, or focus on its terminal
-block, wakes it in under half a second.
+A frozen process uses almost no RAM and no CPU. A request wakes it in under half a
+second. Focus on its [Rex](#rex) block wakes it in about 0.15 s.
 
 ```
 $ brumate ls
@@ -23,7 +23,13 @@ Details and method: [BENCHMARK.md](BENCHMARK.md).
 |---|---|---|---|
 | Vite dev server (2000 modules) | 479 MB → 40 MB | 51 MB | 0.45 s |
 | Claude Code, headless | 138 MB → 4 MB | 24 MB | 0.42 s |
-| Claude Code, in a Rex block | 210 MB → 63 MB | 34 MB | 0.22 s (focus to typed text) |
+| Claude Code, in a Rex block | 210 MB → 63 MB | 34 MB | 0.12–0.18 s (focus to running), 0.22 s (to typed text) |
+
+Footprint is the sum over the whole process group, for example `claude` and its MCP
+servers. A single `claude` process without MCP servers is smaller: 189–195 MB running
+and 8–26 MB frozen. While a group is frozen, the RAM is free. After the wake the
+memory is back in RAM, but the system counts it for the process only when the process
+touches it, so the footprint grows again as the process works.
 
 ## Install
 
@@ -35,7 +41,8 @@ brumate install     # LaunchAgent local.brumate, logs in ~/Library/Logs/brumate.
 brumate ls          # what brumate tracks
 ```
 
-By default it freezes a group after 1 h without activity. Try it at once on any
+By default it freezes a group after 1 h without activity. To see it sooner, set
+`idle = "10m"` in the [config file](#configuration). Or try it at once on any
 process group:
 
 ```sh
