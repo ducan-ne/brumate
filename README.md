@@ -1,90 +1,178 @@
 # brumate
 
-Freeze idle dev servers and terminal programs (Claude Code) on macOS, so the
-kernel compresses their memory and moves it to swap. A request to a frozen
-server, or focus on a frozen Rex block, thaws it automatically. After a long
-idle time (default 12 h) brumate ends the process to free the swap space.
+Freeze idle dev servers and coding agents on macOS, and swap their memory to disk.
+A frozen process uses almost no RAM and no CPU. A request, or focus on its terminal
+block, wakes it in under half a second.
 
-## How it works
+```
+$ brumate ls
+   PGID  STATE              IDLE       RSS  FOOTPRINT      DISK  PORTS        COMMAND
+  39712  swapped             38s      92 MB      39 MB     51 MB  5199         node node_modules/.bin/vite --port 5199 --strictPort
+  33658  swapped (rex)    2m 48s     243 MB      63 MB     33 MB  54015        claude --dangerously-skip-permissions
+```
 
-- Every 10 s the daemon finds your dev servers by argv and tracks their
-  process group. `--dev` gives the list (default `vite`, `rsbuild`, `rspack`).
-  An entry can have more words, for example `--dev "node --watch"`; each word
-  must match the next argv entry by file name. `vite:dev` style subcommands
-  also match.
-- It also tracks programs named by `--tui` (default `claude`) when they are the
-  foreground program of a Rex block, or when another program drives them
-  through stdin (a pipe or a Unix socket), as T3 Code does with headless
-  Claude Code. A `rex do` Lua script (`src/rex_watch.lua`) reports block focus
-  and foreground pids over one Rex connection.
-- A group is idle when it uses less than 3% of one core and its Rex block is
-  not focused. After the idle threshold (default 1 h) the daemon sends
-  `SIGSTOP` to the group. It only does this when there is a way to wake the
-  group: a listening TCP socket, a Rex block, or a stdin pipe or socket.
-- Every 250 ms the daemon reads the socket queues of frozen groups and the
-  stdin of driven programs (`proc_pidfdinfo`). A waiting connection, unread
-  request bytes, or unread stdin → `SIGCONT`.
-- When a frozen Rex block gets focus → `SIGCONT`. Keys typed into a frozen
-  block are kept and delivered after the thaw.
-- Right after the freeze, each process of the group with more than 32 MB
-  resident memory is swapped to disk by brumate itself, if the process gives
-  its task port (`node` does; `bun` and `claude` do not, so they stay only
-  frozen). brumate copies its private memory to
-  `~/Library/Application Support/brumate/swap/<pid>-<start>.zst`, fsyncs it,
-  records it in `state.json`, and then replaces that memory with empty pages,
-  so the RAM is free at once (Vite: ~1 GB → ~150 MB RAM, ~100 MB on disk,
-  ~0.6 s). On wake it writes the file back (~0.6 s), deletes it, then sends
-  `SIGCONT`.
-- With the root helper (`sudo brumate install-swapd`), every process can be
-  swapped, also `claude` and `bun`. Root gets any task port when the SIP
-  debugging restrictions are off (`csrutil status`: "Debugging Restrictions:
-  disabled"). The helper is a LaunchDaemon (`local.brumate.swapd`, binary
-  copied to `/Library/PrivilegedHelperTools`, files in
-  `/var/db/brumate/<uid>/`, root only). It swaps only stopped processes of the
-  user who connects (checked with `getpeereid`), never root or setuid
-  processes, and the user cannot read the files. The daemon uses the helper
-  when it answers at startup; otherwise it swaps locally. Claude Code: ~400 MB
-  → ~35 MB footprint, ~40 MB on disk, wake by focus in ~0.3 s.
-- Thread stacks are not swapped: the kernel writes to the stacks of GCD
-  worker threads also while a process is stopped, and a restore would undo
-  that (Claude Code crashed this way in a test).
-- A swapped process must never run without its memory. If the restore fails,
-  if the file is missing, or if someone else continues the process, brumate
-  kills it. The 12 h rule kills swapped processes before it ends the group.
-- After `--kill-after` idle (default 12 h) a frozen group gets `SIGTERM` and
-  `SIGCONT`, and `SIGKILL` 10 s later if it is still alive.
-- If the group is the foreground job of a terminal, its shell is stopped first
-  and continued last. Otherwise the shell takes the terminal back.
-- The daemon never freezes its own process group or a group of one of its
-  ancestors (taken at startup). So a test daemon started from a Claude Code
-  session never freezes that session.
-- Frozen groups are saved in `~/Library/Application Support/brumate/state.json`.
-  After a crash the daemon takes them back (swapped memory too). On SIGTERM it
-  restores and thaws everything.
+> **Experimental.** brumate changes the memory of running processes. Read
+> [Risks](#risks) before you use it on work you cannot lose.
 
-See `EXPERIMENTS.md` for the measurements behind this design.
+## Results
 
-## Use
+Apple M1 Pro, 32 GB, macOS 27. Frozen for 60 s, then woken by a real request.
+Details and method: [BENCHMARK.md](BENCHMARK.md).
+
+| Workload | Footprint running → frozen | Swap file | Wake |
+|---|---|---|---|
+| Vite dev server (2000 modules) | 479 MB → 40 MB | 51 MB | 0.45 s |
+| Claude Code, headless | 138 MB → 4 MB | 24 MB | 0.42 s |
+| Claude Code, in a Rex block | 210 MB → 63 MB | 34 MB | 0.22 s (focus to typed text) |
+
+## Install
+
+brumate needs macOS on Apple Silicon and a Rust toolchain.
 
 ```sh
-cargo install --path .
-brumate install --idle 1h --kill-after 12h --tui claude \
-  --dev vite --dev rsbuild --dev rspack --dev "node --watch"
-                            # LaunchAgent local.brumate, logs in ~/Library/Logs/brumate.log
-brumate ls                  # STATE is running, frozen, swapped or ending; DISK is the swap file size
-brumate freeze <pid>        # freeze any process group now (e.g. a Claude Code session)
-brumate thaw <pid> | --all
+cargo install --git https://github.com/ducan-ne/brumate
+brumate install     # LaunchAgent local.brumate, logs in ~/Library/Logs/brumate.log
+brumate ls          # what brumate tracks
+```
+
+By default it freezes a group after 1 h without activity. Try it at once on any
+process group:
+
+```sh
+brumate freeze <pid>
+brumate ls          # STATE: frozen or swapped; DISK: size of the swap file
+brumate thaw <pid>
+```
+
+## What it freezes, and what wakes it
+
+| Group | Found by | Wakes on |
+|---|---|---|
+| Dev servers: `vite`, `rsbuild`, `rspack` (`--dev` changes the list; an entry can have more words, for example `--dev "node --watch"`) | argv, every 10 s | a waiting connection on a listening port of the group |
+| Coding agents: `claude`, `codex`, `agy`, `agy_acp_server.par` (`--tui` changes the list) | the foreground program of a [Rex](#rex) block, or a program that another program drives through stdin (for example T3 Code) | focus on the Rex block, or unread input on stdin |
+
+A group is idle when it uses less than 3% of one core and its Rex block is not
+focused. brumate only freezes a group when it has a way to wake it. A plain
+terminal that is not Rex has no wake signal, so a `claude` there is not tracked.
+You can still freeze it by hand and thaw it with `brumate thaw`.
+
+After `--kill-after` (default 12 h) a frozen group is ended, to free its swap space.
+All options: `brumate install --help`.
+
+## Requirements
+
+- macOS on Apple Silicon (the wake detection reads arm64 thread registers).
+- **No SIP change is needed for the default mode.** Freeze works for every
+  process. Swap works for programs that give their task port to the same user:
+  `node` does (Vite and others), `bun` and `claude` do not. Those stay frozen,
+  but their memory stays in RAM.
+
+### Root helper (optional)
+
+To swap `claude`, `bun` and other programs that refuse, install the root helper:
+
+```sh
+sudo brumate install-swapd
+brumate install        # restart the daemon so it uses the helper
+```
+
+The helper needs the task port of other processes. macOS gives it to root only when
+the SIP **debugging restrictions** are off. Check with `csrutil status`: it must say
+`Debugging Restrictions: disabled`. To turn only this part off, boot into Recovery
+and run:
+
+```sh
+csrutil enable --without debug
+```
+
+**This lowers the security of your Mac.** Any root process can then read and change
+the memory of your other processes, and Apple does not support the setting. Do it
+only if you accept this. Without it, brumate still works (see above).
+
+What the helper does and does not do: it is a LaunchDaemon (`local.brumate.swapd`,
+binary in `/Library/PrivilegedHelperTools`, files in `/var/db/brumate/<uid>/`, root
+only). It swaps only stopped processes of the user who connects (checked with
+`getpeereid`), never root or setuid processes, and the user cannot read the files.
+Remove it with `sudo brumate uninstall-swapd`.
+
+### Rex
+
+[Rex](https://www.superlogical.com/rex) is the terminal multiplexer that brumate reads focus and
+foreground processes from (a `rex do` Lua script, `src/rex_watch.lua`). It is optional:
+without it, dev servers and agents that other programs drive through stdin still work.
+
+## Risks
+
+- **A swapped process must never run without its memory.** brumate puts the memory
+  back before it continues the process. If the restore fails, if the file is missing,
+  or if someone else continues the process, brumate kills it. Work that the process
+  did not save is lost.
+- **Early versions lost data.** A bug restored old memory over data that the kernel
+  wrote while the process was stopped (a blocking `read()` that finished). It is
+  fixed and tested, but this tool is young. Please open an issue if a process hangs after a wake.
+- **Frozen means no clock.** A frozen process misses timers and keepalives. Open
+  network connections can time out while it sleeps. Agents and servers usually
+  reconnect; some do not.
+- **Memory pressure.** When the system swap is almost full, a restore can take
+  seconds, because the kernel must page the data back in.
+- brumate never freezes a group that a macOS app leads, its own process group, or the
+  group of one of its ancestors.
+
+## Commands
+
+```sh
+brumate install [--idle 1h] [--kill-after 12h] [--dev vite]… [--tui claude]…
 brumate uninstall
-sudo brumate install-swapd  # optional root helper: swap claude, bun and others too
+brumate ls [--json]         # STATE: running, frozen, swapped or ending
+brumate freeze <pid>        # freeze the process group of <pid> now
+brumate thaw <pid> | --all
+sudo brumate install-swapd  # optional root helper
 sudo brumate uninstall-swapd
 ```
 
-`brumate daemon --idle 30s --kill-after 2m --tui fakeclaude` runs the daemon in
-the foreground for testing. Stop the LaunchAgent first, so only one daemon runs.
+`brumate daemon --idle 30s --kill-after 2m --tui fakeclaude` runs the daemon in the
+foreground for testing. Stop the LaunchAgent first, so only one daemon runs.
 
-A focused block counts as active. The Rex API reports a focused block for each
-session the app shows, but not which session is on screen and not whether Rex
-is the frontmost app.
+## How it works
 
-Manually frozen groups without a listening socket (for example a TUI) do not
-wake by themselves. Use `brumate thaw`.
+1. **Find.** Every 10 s the daemon finds dev servers by argv and agents by their
+   Rex block or stdin driver, and tracks their process group.
+2. **Freeze.** After the idle time, it sends `SIGSTOP` to the group. If the group is
+   the foreground job of a terminal, it stops the shell first and continues it last,
+   so the shell does not take the terminal back.
+3. **Swap.** Each process with more than 32 MB resident memory is swapped to disk by
+   brumate itself through its task port: it copies the private, writable memory to
+   `~/Library/Application Support/brumate/swap/<pid>-<start>.zst` (zstd, in 8 MB
+   frames, on all cores), fsyncs the file, records it in `state.json`, and then
+   replaces that memory with empty pages. The RAM is free at once. Thread stacks stay
+   in RAM, because the kernel writes to them while the process is stopped.
+4. **Watch.** Every 250 ms the daemon reads the socket queues of frozen groups and
+   the stdin of driven programs. A waiting connection or unread input → wake.
+   Programs that sit in a blocking `read()` on stdin (Go, Rust, Python) take the data
+   even while stopped, so brumate reads their thread registers instead: when fewer
+   threads wait in a `read` on fd 0 than at the freeze, input came.
+5. **Wake.** brumate writes the file back (on all cores, keeping any byte that the
+   kernel wrote after the swap), deletes it, then sends `SIGCONT`. A frozen Rex block
+   also wakes on focus; keys typed into it are kept and delivered after the wake.
+6. **End.** After `--kill-after`, a frozen group gets `SIGTERM` and `SIGCONT`, then
+   `SIGKILL` 10 s later if it is still alive. Swapped processes are killed first.
+
+Frozen groups are saved in `~/Library/Application Support/brumate/state.json`. After
+a crash the daemon takes them back, with their swapped memory. On `SIGTERM` it
+restores and thaws everything.
+
+macOS has no API to page out one chosen process, so brumate does the swap itself.
+[EXPERIMENTS.md](EXPERIMENTS.md) has the measurements and failed attempts behind this
+design.
+
+## Development
+
+```sh
+cargo test      # the swap tests need `node` and a task port for it
+cargo clippy --all-targets
+bun bench/bench.ts vite claude
+```
+
+## License
+
+[MIT](LICENSE)

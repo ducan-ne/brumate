@@ -1,0 +1,95 @@
+{
+  "machine": {
+    "model": "MacBookPro18,3",
+    "cpu": "Apple M1 Pro",
+    "memoryGB": 32,
+    "macos": "27.0.1",
+    "swapHelper": true,
+    "date": "2026-11-29T22:03:20.804Z"
+  },
+  "holdSecs": 60,
+  "results": [
+    {
+      "name": "vite",
+      "what": "Vite 7.3.7 dev server, React app with 2000 modules (node v24.15.0)",
+      "baseline": {
+        "firstOutput": 16.907916999999998,
+        "done": 16.92116699999997,
+        "ok": true
+      },
+      "running": {
+        "pgid": 39712,
+        "command": "node node_modules/.bin/vite --port 5199 --strictPort",
+        "ports": [
+          5199
+        ],
+        "state": "running",
+        "in_rex": false,
+        "idle_secs": 6,
+        "resident": 585613312,
+        "footprint": 502493272,
+        "disk": 0
+      },
+      "freezeSecs": 0.5078308339999994,
+      "heldSecs": 60,
+      "frozen": {
+        "pgid": 39712,
+        "command": "node node_modules/.bin/vite --port 5199 --strictPort",
+        "ports": [
+          5199
+        ],
+        "state": "swapped",
+        "in_rex": false,
+        "idle_secs": 67,
+        "resident": 96567296,
+        "footprint": 41419960,
+        "disk": 53995572
+      },
+      "wakeSecs": 0.4514831669999985,
+      "afterWake": {
+        "firstOutput": 537.2068330000038,
+        "done": 537.2153330000001,
+        "ok": true
+      }
+    },
+    {
+      "name": "claude",
+      "what": "Claude Code 2.1.332, headless stream-json (claude-haiku-5-5)",
+      "baseline": {
+        "firstOutput": 10.697749999992084,
+        "done": 770.2247079999943,
+        "ok": true
+      },
+      "running": {
+        "pgid": 41707,
+        "command": "claude --input-format stream-json --output-format stream-json --verbose --model…",
+        "ports": [],
+        "state": "running",
+        "in_rex": false,
+        "idle_secs": 3,
+        "resident": 258310144,
+        "footprint": 144639392,
+        "disk": 0
+      },
+      "freezeSecs": 0.22602170900000784,
+      "heldSecs": 60,
+      "frozen": {
+        "pgid": 41707,
+        "command": "claude --input-format stream-json --output-format stream-json --verbose --model…",
+        "ports": [],
+        "state": "swapped",
+        "in_rex": false,
+        "idle_secs": 63,
+        "resident": 91357184,
+        "footprint": 4391920,
+        "disk": 24801842
+      },
+      "wakeSecs": 0.4219899999999907,
+      "afterWake": {
+        "firstOutput": 456.6497499999823,
+        "done": 1277.8268749999988,
+        "ok": true
+      }
+    }
+  ]
+}
