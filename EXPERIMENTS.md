@@ -201,3 +201,54 @@ daemon with the root helper, `brumate freeze`, then a new message:
 
 Not tested: whether T3 Code itself sends something on its own (a keepalive)
 that would wake a frozen session, or times out while a session is frozen.
+
+## 9. Codex and Antigravity (`agy`): blocking stdin readers
+
+Headless: `codex app-server` (JSON-RPC over stdio) and `agy acp` (ACP over
+stdio; T3 Code runs the same server as `agy_acp_server.par`). Both read fd 0,
+a Unix socket.
+
+First result: a frozen `agy` never woke on a new request, and `codex` woke
+1 s after the freeze with no request.
+
+**No wake.** `cat` with a socket on stdin, frozen by brumate, then one line
+written: `sleep 30` (never reads) woke after 0.4 s, `cat` never. A thread
+that sleeps in `read()` takes the data while the process is stopped: the
+kernel wakes the thread, copies the data, and holds the thread before it
+returns to user mode. The socket buffer stays empty (`sbi_cc` 0). Go (`agy`),
+Rust/tokio (`codex`) and Python read stdin this way; Node uses kqueue, so its
+data stays in the buffer.
+
+Signals that do not work on macOS 27:
+- `sbi_flags` of the receive buffer: always `0x104` (`SB_RECV|SB_UNIX`).
+  Newer XNU counts waiters in `sb_waiters`, which `proc_info` does not export.
+  (`PIPE_WANTR` in `pipe_status` works, but only for pipes.)
+- `pth_run_state` of `PROC_PIDTHREADINFO`: the thread stays `WAITING` (it now
+  waits on the suspend).
+- Thread system time: it goes up with the read, but timers also make it go
+  up (`agy`: +133 µs at +30 s without input).
+
+Signal that works: the thread registers (`thread_get_state`, through the task
+port). A thread blocked in a read has the syscall number in `x16` (read,
+readv, recvfrom, recvmsg, and their `_nocancel` forms), fd 0 in `x0`, and
+`pc` right after `svc #0x80`. When the read completes, the kernel writes the
+byte count into `x0` before it holds the thread. Test: `node -e
+"fs.readSync(0, ...)"`, stopped: 1 such thread; one write: 0 threads, and
+`sbi_cc` still 0. brumate counts these threads at the freeze, and wakes the
+group when the count goes down.
+
+**False wake.** The log reason: `318 unread bytes on port 52785`. `agy` keeps
+HTTPS connections to Google; the servers send data (HTTP/2 pings, TLS
+tickets). Only connections to a listening port of the group carry requests,
+so now only those count.
+
+**Group of an app.** The log showed `tracking group 17686 (claude -p ...)`;
+17686 is the T3 Code app. T3 Code starts some short `claude -p` calls without
+a new process group. brumate now skips groups that an app executable leads.
+
+TUIs (`tui.py`, a pseudo-terminal; freeze, 5 s, thaw, then type a prompt):
+
+| TUI | RSS → frozen | footprint frozen | swap file | answered after thaw |
+|---|---|---|---|---|
+| `codex` 0.167.0 | 213 → 125 MB | 17 MB | 11 MB | yes |
+| `agy` | 280 → 140 MB | 57 MB | 14 MB | yes, 4 of 5 runs (the first run: the test typed before the TUI was ready) |

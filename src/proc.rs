@@ -162,13 +162,6 @@ pub struct TcpSocket {
     pub unread_bytes: u32,
 }
 
-impl TcpSocket {
-    /// Someone wants an answer from this socket.
-    pub fn has_waiting_work(&self) -> bool {
-        (self.listening && self.pending_accepts > 0) || (self.established && self.unread_bytes > 0)
-    }
-}
-
 /// `struct pipe_fdinfo` from `<sys/proc_info.h>`.
 #[repr(C)]
 #[derive(Default)]
@@ -192,6 +185,10 @@ impl PIDFDInfo for PipeFDInfo {
 /// `None` for anything else (a terminal, a file). A program driven by another
 /// program gets its requests this way: Claude Code under T3 Code reads a Unix
 /// socket, because Node gives child processes socket pairs for stdio.
+///
+/// Programs that wait in a blocking read (Go, Rust, Python) take new data at
+/// once, also while stopped, so the count stays 0 for them; see
+/// `swap::Swapper::stdin_reads`. Node waits in kqueue, so its data stays here.
 pub fn stdin_unread(pid: i32) -> Option<u64> {
     if let Ok(pipe) = pidfdinfo::<PipeFDInfo>(pid, 0) {
         return Some(pipe.stat.vst_size.max(0) as u64);
@@ -292,9 +289,9 @@ mod tests {
                 .find(|s| s.listening && s.local_port == port)
                 .unwrap()
         };
-        assert!(!find().has_waiting_work());
+        assert_eq!(find().pending_accepts, 0);
         let _client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(find().has_waiting_work());
+        assert!(find().pending_accepts > 0);
     }
 }

@@ -31,6 +31,7 @@ enum Request {
     Restore(ProcId),
     Delete(ProcId),
     Files,
+    StdinReads(ProcId),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +104,7 @@ fn handle(uid: u32, req: Request, stores: &mut HashMap<u32, Store>) -> Result<Re
             Response::Done
         }
         Request::Files => Response::Files(store.files()?),
+        Request::StdinReads(p) => Response::Bytes(store.stdin_reads(p)? as u64),
     })
 }
 
@@ -162,6 +164,9 @@ impl Swapper for Client {
             Response::Files(f) => Ok(f),
             r => bail!("unexpected response {r:?}"),
         }
+    }
+    fn stdin_reads(&mut self, p: ProcId) -> Result<usize> {
+        Ok(self.bytes(Request::StdinReads(p))? as usize)
     }
 }
 

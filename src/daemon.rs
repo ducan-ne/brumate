@@ -55,6 +55,10 @@ struct Frozen {
     shell: Option<ProcId>,
     /// Processes whose memory is in a swap file. They must not run until it is restored.
     swapped: Vec<Swapped>,
+    /// Threads of the anchor that waited in a read on stdin when the group
+    /// was frozen (see `swap::Swapper::stdin_reads`).
+    #[serde(default)]
+    stdin_reads: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +131,26 @@ impl Target {
     /// Unread input on the anchor's stdin, if stdin is a pipe or a socket.
     fn stdin_unread(&self) -> Option<u64> {
         self.anchor.current().and_then(|p| proc::stdin_unread(p.pid))
+    }
+
+    /// Why a frozen group must wake, if it must.
+    fn wake_reason(&self) -> Option<String> {
+        self.frozen.as_ref()?;
+        if let Some(n) = self.stdin_unread().filter(|&n| n > 0) {
+            return Some(format!("{n} unread bytes on stdin"));
+        }
+        let sockets = self.sockets();
+        let listening: HashSet<u16> = sockets.iter().filter(|s| s.listening).map(|s| s.local_port).collect();
+        sockets.iter().find_map(|s| match () {
+            _ if s.listening && s.pending_accepts > 0 => Some(format!("connection on port {}", s.local_port)),
+            // Only inbound connections carry requests: they have the port of a
+            // listener. Outgoing ones (an agent's API connection) get pings and
+            // other data from the server that are no work for the group.
+            _ if s.established && s.unread_bytes > 0 && listening.contains(&s.local_port) => {
+                Some(format!("{} unread bytes on port {}", s.unread_bytes, s.local_port))
+            }
+            _ => None,
+        })
     }
 
     fn idle_for(&self, now: SystemTime) -> Duration {
@@ -249,6 +273,18 @@ fn is_dev_server(argv: &[String], tools: &[String]) -> bool {
 
 fn is_tui(argv: &[String], tools: &[String]) -> bool {
     argv_matches(argv, 2, tools)
+}
+
+/// True when the group leader is the executable of a macOS app bundle. An app
+/// that starts a tool without a new process group (T3 Code does this for some
+/// `claude -p` calls) shares its group with the tool, and freezing that group
+/// would freeze the app.
+fn is_app_group(pgid: i32) -> bool {
+    proc::argv(pgid).and_then(|a| a.into_iter().next()).is_some_and(|exe| is_app_executable(&exe))
+}
+
+fn is_app_executable(exe: &str) -> bool {
+    exe.contains(".app/Contents/MacOS/")
 }
 
 fn format_command(argv: &[String]) -> String {
@@ -383,7 +419,7 @@ impl Daemon {
             let Some(argv) = proc::argv(p.pid) else { continue };
             let driven = self.rex_groups.contains_key(&p.pgid) || proc::stdin_unread(p.pid).is_some();
             let tui = driven && is_tui(&argv, &self.cfg.tui_tools);
-            if tui || is_dev_server(&argv, &self.cfg.dev_tools) {
+            if (tui || is_dev_server(&argv, &self.cfg.dev_tools)) && !is_app_group(p.pgid) {
                 let t = Target::new(&p, &argv, true);
                 log!("tracking group {} ({})", t.pgid, t.command);
                 self.targets.insert(t.pgid, t);
@@ -443,17 +479,17 @@ impl Daemon {
             t.last_cpu_ns = cpu;
             // Freeze only what can wake again: a Rex block, a stdin pipe or
             // socket, or a listening socket.
-            let can_wake =
-                in_rex.is_some() || t.stdin_unread().is_some() || t.sockets().iter().any(|s| s.listening);
-            if t.auto && t.idle_for(now) >= self.cfg.idle && can_wake {
-                to_freeze.push(t.pgid);
+            let listening = t.sockets().iter().any(|s| s.listening);
+            let driven = t.stdin_unread().is_some();
+            if t.auto && t.idle_for(now) >= self.cfg.idle && (in_rex.is_some() || listening || driven) {
+                to_freeze.push((t.pgid, in_rex.is_none() && !listening));
             }
         }
         for s in &lost {
             self.discard(s);
         }
-        for pgid in to_freeze {
-            if let Err(e) = self.freeze(pgid) {
+        for (pgid, stdin_only) in to_freeze {
+            if let Err(e) = self.freeze(pgid, stdin_only) {
                 log!("cannot freeze group {pgid}: {e:#}");
             }
             changed = true;
@@ -468,33 +504,67 @@ impl Daemon {
     }
 
     fn wake_waiting(&mut self) {
-        let waiting: Vec<i32> = self
+        let mut waiting: Vec<(i32, String)> = self
             .targets
             .values()
             .filter(|t| t.frozen.is_some())
-            .filter(|t| t.stdin_unread().is_some_and(|n| n > 0) || t.sockets().iter().any(|s| s.has_waiting_work()))
-            .map(|t| t.pgid)
+            .filter_map(|t| t.wake_reason().map(|r| (t.pgid, r)))
             .collect();
-        for pgid in waiting {
-            log!("input waiting for group {pgid}");
+        let readers: Vec<(i32, ProcId, usize)> = self
+            .targets
+            .values()
+            .filter_map(|t| Some((t.pgid, t.anchor, t.frozen.as_ref()?.stdin_reads)))
+            .filter(|&(pgid, _, n)| n > 0 && !waiting.iter().any(|w| w.0 == pgid))
+            .collect();
+        let helper = self.use_helper;
+        for (pgid, anchor, n) in readers {
+            if self.swapper(helper).stdin_reads(anchor).is_ok_and(|now| now < n) {
+                waiting.push((pgid, "input on stdin".into()));
+            }
+        }
+        for (pgid, reason) in waiting {
+            log!("waking group {pgid}: {reason}");
             if let Err(e) = self.thaw(pgid) {
                 log!("cannot thaw group {pgid}: {e:#}");
             }
         }
     }
 
-    fn freeze(&mut self, pgid: i32) -> Result<String> {
+    /// `stdin_only`: stdin is the only way to wake the group, so the freeze
+    /// must be able to see input to a blocking reader (`stdin_reads`).
+    fn freeze(&mut self, pgid: i32, stdin_only: bool) -> Result<String> {
         anyhow::ensure!(
             !self.protected.contains(&pgid),
             "refusing to freeze process group {pgid}: brumate was started from it"
         );
-        let t = self.targets.get_mut(&pgid).context("group is not tracked")?;
+        anyhow::ensure!(!is_app_group(pgid), "refusing to freeze process group {pgid}: an app leads it");
+        let t = self.targets.get(&pgid).context("group is not tracked")?;
         if t.frozen.is_some() {
             return Ok(format!("group {pgid} is already frozen"));
         }
+        let (anchor, driven) = (t.anchor, t.stdin_unread().is_some());
         let before = t.usage();
         let shell = group::freeze(pgid)?;
-        t.frozen = Some(Frozen { at: SystemTime::now(), shell, swapped: Vec::new() });
+        // SIGSTOP takes effect a little later than kill() returns.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !group::is_frozen(pgid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let helper = self.use_helper;
+        let stdin_reads = match driven.then(|| self.swapper(helper).stdin_reads(anchor)) {
+            Some(Ok(n)) => n,
+            Some(Err(e)) if stdin_only => {
+                group::thaw(pgid, shell)?;
+                // Try again after the next idle period, not at every scan.
+                if let Some(t) = self.targets.get_mut(&pgid) {
+                    t.last_active = SystemTime::now();
+                }
+                anyhow::bail!("stdin is the only way to wake it, and its readers cannot be seen ({e:#}); not frozen");
+            }
+            _ => 0,
+        };
+        let t = self.targets.get_mut(&pgid).context("group is not tracked")?;
+        t.frozen = Some(Frozen { at: SystemTime::now(), shell, swapped: Vec::new(), stdin_reads });
         let msg = format!(
             "froze group {pgid} ({}), rss {}{}",
             t.command,
@@ -509,11 +579,6 @@ impl Daemon {
 
     /// Move the memory of each large process in a frozen group to a swap file.
     fn swap_out(&mut self, pgid: i32) {
-        // SIGSTOP takes effect a little later than kill() returns.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !group::is_frozen(pgid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
         for p in proc::group_members(pgid) {
             if proc::usage(p.pid).is_none_or(|u| u.resident < MIN_SWAP) {
                 continue;
@@ -639,7 +704,7 @@ impl Daemon {
             let argv = proc::argv(pid).unwrap_or_else(|| vec![p.name.clone()]);
             slot.insert(Target::new(&p, &argv, false));
         }
-        let result = self.freeze(p.pgid);
+        let result = self.freeze(p.pgid, false);
         if result.is_err() && self.targets.get(&p.pgid).is_some_and(|t| !t.auto) {
             self.targets.remove(&p.pgid);
         }
@@ -725,6 +790,8 @@ mod tests {
         assert!(is_tui(&argv("node /home/x/.bin/claude"), &tools));
         assert!(!is_tui(&argv("bash -c claude"), &tools));
         assert!(!is_tui(&argv("fakeclaude"), &tools));
+        assert!(is_app_executable("/Applications/T3 Code (Nightly).app/Contents/MacOS/T3 Code (Nightly)"));
+        assert!(!is_app_executable("/Users/x/.local/bin/claude"));
     }
 
     #[test]

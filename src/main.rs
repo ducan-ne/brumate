@@ -38,7 +38,11 @@ enum Cmd {
         opts: Options,
     },
     /// List tracked process groups.
-    Ls,
+    Ls {
+        /// Print JSON (sizes in bytes).
+        #[arg(long)]
+        json: bool,
+    },
     /// Freeze the process group of PID now.
     Freeze { pid: i32 },
     /// Thaw the process group of PID, or all frozen groups.
@@ -72,9 +76,11 @@ struct Options {
     /// End a frozen process group after it is idle for this long, to free its swap space.
     #[arg(long, default_value = "12h", value_parser = humantime::parse_duration)]
     kill_after: Duration,
-    /// Terminal program to freeze when it runs in a Rex block or reads a pipe
-    /// on stdin. Repeat for more.
-    #[arg(long = "tui", default_value = "claude")]
+    /// Terminal program to freeze when it runs in a Rex block, or when another
+    /// program drives it through stdin (a pipe or a Unix socket). Repeat for
+    /// more; replaces the default list. `agy_acp_server.par` is the Antigravity
+    /// ACP server that T3 Code starts.
+    #[arg(long = "tui", default_values = ["claude", "codex", "agy", "agy_acp_server.par"])]
     tui_tools: Vec<String>,
     /// Dev server to freeze, as argv words matched by file name, for example
     /// `vite` or "node --watch". Repeat for more; replaces the default list.
@@ -100,7 +106,7 @@ fn main() -> Result<()> {
                 tui_tools: opts.tui_tools,
             })
         }
-        Cmd::Ls => list(),
+        Cmd::Ls { json } => list(json),
         Cmd::Freeze { pid } => print_done(ipc::call(&Request::Freeze { pid })?),
         Cmd::Thaw { pid: Some(pid), .. } => print_done(ipc::call(&Request::Thaw { pid })?),
         Cmd::Thaw { pid: None, .. } => print_done(ipc::call(&Request::ThawAll)?),
@@ -122,10 +128,14 @@ fn print_done(resp: Response) -> Result<()> {
     Ok(())
 }
 
-fn list() -> Result<()> {
+fn list(json: bool) -> Result<()> {
     let Response::Targets(targets) = ipc::call(&Request::List)? else {
         anyhow::bail!("unexpected response");
     };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&targets)?);
+        return Ok(());
+    }
     if targets.is_empty() {
         println!("no tracked process groups");
         return Ok(());
