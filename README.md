@@ -94,6 +94,12 @@ the install with a message and does not leave a daemon that crashes in a loop.
   process. Swap works for programs that give their task port to the same user:
   `node` does (Vite and others), `bun` and `claude` do not. Those stay frozen,
   but their memory stays in RAM.
+- **Bun does not give its task port yet.** Checked on 2026-11-30 as a normal user: Bun 1.4.5
+  (latest stable) and 1.4.6-canary both refuse, and so does Claude Code 2.1.332, which
+  is built on Bun 1.4.6. Their builds have no `get-task-allow` entitlement, and `node` has it.
+  Until Bun changes this, swapping `bun` and `claude` needs the root helper below, and the
+  helper needs the SIP debugging restriction off. When a Bun release works without it,
+  this note and the helper step for Bun go away.
 
 ### Root helper (optional)
 
