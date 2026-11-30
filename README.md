@@ -58,9 +58,10 @@ brumate thaw <pid>
 | Dev servers: `vite`, `rsbuild`, `rspack` (add more in the [config file](#configuration)) | argv, every 10 s | a waiting connection on a listening port of the group |
 | Coding agents: `claude`, `codex`, `agy`, `agy_acp_server.par` (add more in the [config file](#configuration)) | the foreground program of a [Rex](#rex) block, or a program that another program drives through stdin (for example T3 Code) | focus on the Rex block, or unread input on stdin |
 
-A group is idle when it uses less than 3% of one core and its Rex block is not
-focused. brumate only freezes a group when it has a way to wake it. A plain
-terminal that is not Rex has no wake signal, so a `claude` there is not tracked.
+A group is idle when it, together with the commands it started (also those in their own
+process groups), uses less than 3% of one core and its Rex block is not focused.
+brumate only freezes a group when it has a way to wake it. A plain terminal that is
+not Rex has no wake signal, so a `claude` there is not tracked.
 You can still freeze it by hand and thaw it with `brumate thaw`.
 
 After `kill_after` (default 12 h) a frozen group is ended, to free its swap space.

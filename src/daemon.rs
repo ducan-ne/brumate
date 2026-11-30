@@ -88,7 +88,7 @@ impl Target {
             last_cpu_ns: 0,
             terminated_at: None,
         };
-        t.last_cpu_ns = t.usage().cpu_ns;
+        t.last_cpu_ns = t.cpu_ns();
         t
     }
 
@@ -97,6 +97,14 @@ impl Target {
             .iter()
             .filter_map(|p| proc::usage(p.pid))
             .fold(Usage::default(), |a, b| a + b)
+    }
+
+    /// CPU time of the group and of everything below it. A command that the
+    /// group's program runs in its own process group (the Bash tool of Claude
+    /// Code does) is activity of the group, too.
+    fn cpu_ns(&self) -> u64 {
+        let below = proc::descendants(self.pgid).into_iter().filter_map(|p| proc::usage(p.pid));
+        self.usage().cpu_ns + below.map(|u| u.cpu_ns).sum::<u64>()
     }
 
     fn sockets(&self) -> Vec<proc::TcpSocket> {
@@ -329,7 +337,7 @@ impl Daemon {
             }
             if t.frozen.is_some() || t.auto {
                 log!("adopted group {} ({}), frozen: {}", t.pgid, t.command, t.frozen.is_some());
-                t.last_cpu_ns = t.usage().cpu_ns;
+                t.last_cpu_ns = t.cpu_ns();
                 d.targets.insert(t.pgid, t);
             }
         }
@@ -471,7 +479,7 @@ impl Daemon {
                 }
                 continue;
             }
-            let cpu = t.usage().cpu_ns;
+            let cpu = t.cpu_ns();
             if cpu.saturating_sub(t.last_cpu_ns) > active_cpu_ns || in_rex == Some(true) {
                 t.last_active = now;
             }
@@ -636,7 +644,7 @@ impl Daemon {
         group::thaw(pgid, f.shell)?;
         let t = self.targets.get_mut(&pgid).context("group is not tracked")?;
         t.last_active = SystemTime::now();
-        t.last_cpu_ns = t.usage().cpu_ns;
+        t.last_cpu_ns = t.cpu_ns();
         let frozen_for = SystemTime::now().duration_since(f.at).unwrap_or_default();
         let msg = format!(
             "thawed group {pgid} ({}) after {}",
@@ -761,6 +769,30 @@ mod tests {
 
     fn dev(a: &str) -> bool {
         is_dev_server(&argv(a), &tools(&["vite", "rsbuild", "rspack", "node --watch"]))
+    }
+
+    #[test]
+    fn counts_cpu_of_commands_in_other_groups() {
+        use std::os::unix::process::CommandExt;
+        // `sh` leads its group and does nothing. Its child `perl` leads another group and burns CPU.
+        let mut sh = std::process::Command::new("/bin/sh")
+            .args(["-c", "perl -e 'setpgrp(0, 0); 1 while 1' & wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = sh.id() as i32;
+        std::thread::sleep(Duration::from_millis(300));
+        let t = Target::new(&proc::info(pgid).unwrap(), &["sh".to_string()], true);
+        let (group, all) = (t.usage().cpu_ns, t.cpu_ns());
+        std::thread::sleep(Duration::from_millis(500));
+        let (group_gain, all_gain) = (t.usage().cpu_ns - group, t.cpu_ns() - all);
+        for p in proc::descendants(pgid) {
+            unsafe { libc::kill(p.pid, libc::SIGKILL) };
+        }
+        sh.kill().unwrap();
+        sh.wait().unwrap();
+        assert!(group_gain < 50_000_000, "the group itself is idle, but used {group_gain} ns");
+        assert!(all_gain > 200_000_000, "the command below it used only {all_gain} ns");
     }
 
     #[test]

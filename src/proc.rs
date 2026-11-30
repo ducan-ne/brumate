@@ -1,5 +1,6 @@
 //! Read-only process inspection through libproc and sysctl.
 
+use std::collections::HashSet;
 use std::ffi::CStr;
 use std::sync::OnceLock;
 
@@ -77,6 +78,26 @@ pub fn group_members(pgid: i32) -> Vec<Proc> {
         .filter_map(|p| info(p as i32))
         .filter(|p| p.pgid == pgid)
         .collect()
+}
+
+/// Processes that are not in group `pgid` but have a member of it as an ancestor.
+/// Programs like Claude Code run each command in its own process group.
+pub fn descendants(pgid: i32) -> Vec<Proc> {
+    descendants_in(pgid, all())
+}
+
+fn descendants_in(pgid: i32, procs: Vec<Proc>) -> Vec<Proc> {
+    let mut known: HashSet<i32> = procs.iter().filter(|p| p.pgid == pgid).map(|p| p.pid).collect();
+    let (mut rest, mut found) = (procs.into_iter().filter(|p| p.pgid != pgid).collect::<Vec<_>>(), Vec::new());
+    loop {
+        let (below, other): (Vec<_>, Vec<_>) = rest.into_iter().partition(|p| known.contains(&p.ppid));
+        if below.is_empty() {
+            return found;
+        }
+        known.extend(below.iter().map(|p| p.pid));
+        found.extend(below);
+        rest = other;
+    }
 }
 
 /// Command line of a process, from `sysctl(KERN_PROCARGS2)`.
@@ -231,6 +252,27 @@ mod tests {
         let mut buf = 2i32.to_ne_bytes().to_vec();
         buf.extend_from_slice(b"/usr/bin/node\0\0\0\0node\0/x/.bin/vite\0PATH=/bin\0");
         assert_eq!(parse_procargs(&buf).unwrap(), vec!["node", "/x/.bin/vite"]);
+    }
+
+    fn fake(pid: i32, ppid: i32, pgid: i32) -> Proc {
+        Proc { pid, ppid, pgid, start: 0, tty: None, tpgid: 0, stopped: false, name: String::new(), uid: 0, setuid: false }
+    }
+
+    #[test]
+    fn finds_descendants_in_other_groups() {
+        let procs = vec![
+            fake(10, 1, 10),  // group leader
+            fake(11, 10, 10), // member of the group
+            fake(20, 10, 20), // child in its own group
+            fake(21, 20, 20), // grandchild
+            fake(22, 21, 22), // great-grandchild in another group
+            fake(30, 11, 30), // child of a member, in its own group
+            fake(40, 1, 40),  // unrelated
+            fake(41, 40, 40), // unrelated
+        ];
+        let mut pids: Vec<i32> = descendants_in(10, procs).iter().map(|p| p.pid).collect();
+        pids.sort();
+        assert_eq!(pids, [20, 21, 22, 30]);
     }
 
     #[test]
